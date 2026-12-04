@@ -239,6 +239,7 @@ class Config(object):
     private_torrent = False
     hash_length = None
     encoding = 'auto'
+    xdev = False
 
     def getencoding(self, preferred=None):
         return osutil.getencoding(self.encoding, preferred)
@@ -1730,7 +1731,7 @@ cftypes.register_cftype(JPEGSheriff_CRC)
 _visited_dirs = set()
 
 
-def visit_dir(name, st=None, noisy=1):
+def visit_dir(name, st=None, noisy=1, dev=None):
     if not config.dereference and os.path.islink(name):
         return 0
     if st is None:
@@ -1738,6 +1739,8 @@ def visit_dir(name, st=None, noisy=1):
             st = os.stat(name)
         except os.error:
             return 0
+    if config.xdev and st.st_dev != dev:
+        return 0
     if S_ISDIR(st.st_mode):
         # the inode check is kinda a hack, but systems that don't have inode numbers probably don't have symlinks either.
         if config.dereference and st.st_ino:
@@ -1749,6 +1752,23 @@ def visit_dir(name, st=None, noisy=1):
             _visited_dirs.add(dir_key)
         return 1
     return 0
+
+
+def get_dev(path):
+    try:
+        return os.stat(path).st_dev
+    except os.error:
+        return None
+
+
+def is_on_other_fs(name, dev):
+    if dev is None:
+        return False
+    try:
+        st = os.stat(name)
+    except os.error:
+        return False
+    return S_ISDIR(st.st_mode) and st.st_dev != dev
 
 
 def test(filename, typename, restrict_typename='auto'):
@@ -1785,7 +1805,7 @@ def test(filename, typename, restrict_typename='auto'):
         return -1
 
 
-def make(cftype, ifilename, testfiles):
+def make(cftype, ifilename, testfiles, dev=None):
     file = None
     if ifilename:
         filename = ifilename
@@ -1806,6 +1826,7 @@ def make(cftype, ifilename, testfiles):
         testfiles = osutil.listdir(osutil.curdiru)
         if config.dirsort:
             strutil.safesort(testfiles)
+        dev = get_dev(osutil.curdiru)
     else:
         tfauto = False
     testdirs = []
@@ -1819,12 +1840,18 @@ def make(cftype, ifilename, testfiles):
         if not tfauto and f == '-':
             f = ''
         elif not os.path.isfile(f):
-            if config.recursive and visit_dir(f):
+            if not tfauto:
+                dev = get_dev(f)
+
+            if config.recursive and visit_dir(f, dev=dev):
                 if config.recursive == 1:
                     testdirs.append(f)
                 elif config.recursive == 2:
                     try:
                         rfiles = osutil.listdir(f)
+                        if config.xdev:
+                            # filter out files that are on different filesystem
+                            rfiles = [x for x in rfiles if not is_on_other_fs(osutil.path_join(f, x), dev)]
                         if config.dirsort:
                             strutil.safesort(rfiles)
                         testfiles[:i] = list(map(lambda x, p=f: osutil.path_join(p, x), rfiles))
@@ -1924,7 +1951,7 @@ def unverified_file(filename):
     stats.unverified += 1
 
 
-def show_unverified_dir(path, unvchild=0):
+def show_unverified_dir(path, unvchild=0, dev=None):
     pathcache = cache.getpathcache(path)
     pathfiles = osutil.listdir(path or osutil.curdiru)
     vsub = 0
@@ -1935,9 +1962,9 @@ def show_unverified_dir(path, unvchild=0):
         filename = osutil.path_join(path, fn)
         try:
             st = os.stat(filename)
-            if S_ISDIR(st.st_mode) and visit_dir(filename, st, noisy=0):
+            if S_ISDIR(st.st_mode) and visit_dir(filename, st, noisy=0, dev=dev):
                 dunvsave = stats.unverified
-                dv = show_unverified_dir(filename, not pathcache)
+                dv = show_unverified_dir(filename, not pathcache, dev=dev)
                 vsub += dv
                 if stats.unverified - dunvsave and not dv:  # if this directory (and its subdirs) had unverified files and no verified files
                     unv_sub_dirs.append(filename)
@@ -1963,15 +1990,15 @@ def show_unverified_dir(path, unvchild=0):
     return vsub + (not not pathcache)
 
 
-def show_unverified_dir_verbose(path):
+def show_unverified_dir_verbose(path, dev=None):
     pathcache = cache.getpathcache(path)
     pathfiles = osutil.listdir(path or osutil.curdiru)
     for fn in pathfiles:
         filename = osutil.path_join(path, fn)
         try:
             st = os.stat(filename)
-            if S_ISDIR(st.st_mode) and visit_dir(filename, st, noisy=0):
-                show_unverified_dir_verbose(filename)
+            if S_ISDIR(st.st_mode) and visit_dir(filename, st, noisy=0, dev=dev):
+                show_unverified_dir_verbose(filename, dev=dev)
             elif not (pathcache.get(fn, {}).get('_verified') or pathcache.get(fn, {}).get('_verified')):
                 if S_ISREG(st.st_mode):
                     show_unverified_file(filename)
@@ -1996,10 +2023,12 @@ def show_unverified_files(filelist):
                 show_unverified_file(filename)
     else:
         _visited_dirs.clear()
+        dev = get_dev(osutil.curdiru)
+
         if config.showunverified == 2:
-            show_unverified_dir_verbose('')
+            show_unverified_dir_verbose('', dev=dev)
         else:
-            show_unverified_dir('')
+            show_unverified_dir('', dev=dev)
 
 
 # md5sum/sha1sum files have no standard extension, so just search for
@@ -2008,19 +2037,19 @@ def show_unverified_files(filelist):
 atrem = re.compile(r'md5|sha1|sha224|sha256|sha384|sha512|b3sum|\.(b3|bk3|csv|sfv|par|p[0-9][0-9]|par2|torrent|crc)(\.gz)?$', re.IGNORECASE)
 
 
-def autotest(typename):
+def autotest(typename, dev=None):
     files = osutil.listdir(osutil.curdiru)
     if config.dirsort:
         strutil.safesort(files)
     for a in files:
-        if config.recursive and visit_dir(a):
+        if config.recursive and visit_dir(a, dev=dev):
             try:
                 chdir(a)
             except EnvironmentError as e:
                 view.ev_d_enverror(a, e)
                 stats.ferror += 1
             else:
-                autotest(typename)
+                autotest(typename, dev=dev)
                 cdup()
         if atrem.search(a):
             test(a, 'auto', typename)
@@ -2056,6 +2085,7 @@ def printusage(err=0):
     phelp('  -VV      don\'t print status line at end either')
     phelp('  -q       quiet mode.  check exit code for success.')
     phelp('  -Q       mostly quiet mode.  only prints status lines.')
+    phelp('  -x       don\'t cross filesystem boundary')
     phelp('  -zz      force making gzipped files, even if not ending in .gz')
     phelp('  -z       make gzipped files in auto create mode')
     phelp('  -Z       don\'t create gzipped files automatically. (default)')
@@ -2127,7 +2157,7 @@ def main(argv=None):
     typename = 'auto'
 
     try:
-        optlist, args = getopt.getopt(argv, 'rRlLTCt:f:mMnNsSp:uUiIvVzZqQh?',
+        optlist, args = getopt.getopt(argv, 'rRlLTCt:f:mMnNsSp:uUiIvVxzZqQh?',
                                       ['list=', 'list0=', 'fixpaths=', 'strippaths=', 'showpaths=', 'renameformat=', 'progress=', 'unquote=', 'help', 'version',
                                        'encoding=',
                                        'announceurl=', 'piece_size_pow2=', 'private_torrent', 'noprivate_torrent',  # torrent options
@@ -2220,6 +2250,8 @@ def main(argv=None):
                 config.setx('verbose', 'Q')
             elif o == '--progress':
                 config.setx('progress', a)
+            elif o == '-x':
+                config.xdev = True
             elif o == '-z':
                 if prevopt == '-z':
                     config.gzip = 2
@@ -2279,7 +2311,8 @@ def main(argv=None):
     if not manual:
         if mode == 0:
             filenamefilter.set_testfiles(args)
-            autotest(typename)
+            dev = get_dev(osutil.curdiru)
+            autotest(typename, dev=dev)
         else:
             if typename == 'auto':
                 typename = config.default_type_name
